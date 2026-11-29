@@ -27,6 +27,10 @@ class Track:
     first_bbox: np.ndarray
     face_id: int = None
     first_crop: np.ndarray = None
+    best_quality: float = 0.0
+    seen_since_embed: int = 0
+    warmup_embeds: int = 0
+    needs_reverify: bool = False
 
 
 class Tracker:
@@ -41,14 +45,26 @@ class Tracker:
         matched, used = [], set()
         if self.tracks and dets:
             m = iou([tr.det.bbox for tr in self.tracks], [d.bbox for d in dets])
+            above = m >= self.iou_threshold
+            ambiguous_tracks = above.sum(axis=1) > 1
+            ambiguous_dets = above.sum(axis=0) > 1
             # ponytail: greedy matching by IoU; Hungarian only matters in dense crowds.
-            for ti, di in sorted(np.argwhere(m >= self.iou_threshold), key=lambda p: -m[p[0], p[1]]):
+            for ti, di in sorted(np.argwhere(above), key=lambda p: -m[p[0], p[1]]):
                 tr = self.tracks[ti]
                 if di in used or tr in matched:
                     continue
                 tr.det, tr.last_t = dets[di], t
+                if ambiguous_tracks[ti] or ambiguous_dets[di]:
+                    tr.needs_reverify = True
                 matched.append(tr)
                 used.add(di)
+
+        if len(matched) > 1:
+            overlap = iou([tr.det.bbox for tr in matched], [tr.det.bbox for tr in matched])
+            np.fill_diagonal(overlap, 0.0)
+            for idx, has_overlap in enumerate((overlap > 0.0).any(axis=1)):
+                if has_overlap:
+                    matched[idx].needs_reverify = True
 
         new = [Track(next(self._ids), d, t, t, d.bbox.copy()) for i, d in enumerate(dets) if i not in used]
         removed = [tr for tr in self.tracks if tr not in matched and t - tr.last_t > self.max_age_s]
