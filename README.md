@@ -64,8 +64,8 @@ The system performs real-time face detection, IoU tracking, facial landmark alig
 
 ```bash
 # Clone the repository
-git clone https://github.com/MOUNIKA-Prabhu/katomaran-visitor-counter-optimization.git
-cd katomaran-visitor-counter-optimization
+git clone https://github.com/AnanyaSekar/visitor_counter1.git
+cd visitor_counter1
 
 # Create virtual environment (optional but recommended)
 python -m venv .venv
