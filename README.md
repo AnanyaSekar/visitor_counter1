@@ -46,10 +46,9 @@ The system performs real-time face detection, IoU tracking, facial landmark alig
 
 ## 3. Hardware & Environment Specifications
 
-- **Execution Mode**: CPU-only
-- **Platform**: Windows AMD64 (Compatible with Linux / macOS)
-- **Logical CPU Cores**: 12 logical cores (Intel / AMD multi-core)
-- **RAM**: Peak memory consumption reduced from ~899 MB down to **425 MB** (52% reduction)
+- **Execution Mode**: CPU-only (`CPUExecutionProvider`)
+- **Benchmark Machine**: Apple M5 (arm64), 10 logical CPU cores, 16 GB RAM, macOS 26.7.3 (compatible with Windows / Linux)
+- **Python & Runtime**: Python 3.14.7, ONNX Runtime 1.31.1, OpenCV 4.14.0.94, NumPy 2.3.5
 - **GPU**: Not required (pure CPU execution)
 
 ---
@@ -135,6 +134,7 @@ streamlit run dashboard.py
 ```json
 {
   "num_threads": 0,
+  "cv_num_threads": 1,
   "detection_frame_skip": 2,
   "det_input_size": 640,
   "det_conf": 0.5,
@@ -143,6 +143,11 @@ streamlit run dashboard.py
   "exit_grace_s": 2.0,
   "registration_min_quality": 0.5,
   "match_threshold": 0.4,
+  "max_embeddings_per_id": 20,
+  "recognition_interval_frames": 4,
+  "recognition_warmup_embeddings": 3,
+  "recognition_quality_delta": 0.15,
+  "embedding_duplicate_threshold": 0.95,
   "models": {
     "detector": "models/yolov8n-face.onnx",
     "recognizer": "models/w600k_mbf.onnx"
@@ -150,15 +155,21 @@ streamlit run dashboard.py
 }
 ```
 
-- `num_threads`: Number of worker threads for ONNX Runtime (0 = auto-detect all available cores).
-- `detection_frame_skip`: Interval for YOLO face detection (2 = every 2nd frame).
-- `det_input_size`: Detector input resolution (640×640).
+- `num_threads`: Intra-op threads for ONNX Runtime (`0` = auto-capped at `min(6, cpu_count)` to avoid oversubscription).
+- `cv_num_threads`: OpenCV worker threads (`1` avoids thread-pool contention with ONNX Runtime).
+- `detection_frame_skip`: Interval for YOLO face detection (`2` = every 2nd frame; skipped video frames use `VideoCapture.grab()`).
+- `det_input_size`: Detector input resolution (`640×640`).
 - `det_conf`: Confidence score cutoff for face detection.
 - `min_face_px`: Minimum face bounding box dimension in pixels to filter distant background clutter.
 - `track_max_age_s`: Time window (seconds) to keep track alive without detection association.
 - `exit_grace_s`: Sighting grace window before an exit event is triggered.
 - `registration_min_quality`: Minimum crop quality required for gallery face registration.
-- `match_threshold`: Cosine similarity threshold for ArcFace identity verification.
+- `match_threshold`: Cosine similarity threshold for ArcFace identity verification (`0.4`).
+- `max_embeddings_per_id`: Maximum in-memory gallery embeddings retained per visitor (`20`, keeping registration anchor at index `0`).
+- `recognition_interval_frames`: Periodic re-verification cadence (in detection cycles) for recognized tracks (`4`).
+- `recognition_warmup_embeddings`: Bounded post-registration warm-up embeddings before throttling engages (`3`).
+- `recognition_quality_delta`: Minimum quality improvement to trigger early gallery refinement (`0.15`).
+- `embedding_duplicate_threshold`: Cosine similarity cutoff above which near-duplicate embeddings are skipped (`0.95`).
 
 ---
 
@@ -188,12 +199,17 @@ out/
 
 ## 8. Summary of Optimizations Implemented
 
-1. **Persistent Detector ONNX Session**: Eliminated per-frame model loading and initialization latency.
-2. **Logit-Space Pre-Filtering**: Reduced exponential floating point operations on 8,400 grid cells.
-3. **Track-Aware Unmirroring**: Skipped redundant mirror passes on empty scenes, cutting empty-frame compute by 50% while preserving sideways profile recovery.
-4. **Adaptive Embedding Throttling**: Eliminated redundant ArcFace neural passes for stable, established tracks.
-5. **Bounded Frame Prefetching**: Cut buffer depth from 48 to 8 frames, reducing resident RAM by **469 MB (52% reduction)**.
-6. **Atomic Write-Before-Commit Persistence**: Wrote crop images prior to DB commits, ensuring 100% crash and kill-test resilience.
+1. **Bounded Quality-Aware Gallery & Matrix Caching (Stage 1)**: Fixed unbounded `Gallery.embs` growth (`max_embeddings_per_id=20`), added near-duplicate filtering (`0.95`), and cached per-ID embedding matrices.
+2. **Quality-Gated Recognition Throttling & Warm-up (Stage 1)**: Added fast pre-quality gating before `warpAffine`/`Laplacian`, bounded gallery warm-up (`3` embeddings), `recognition_interval_frames=4` throttling, and ambiguity/overlap `needs_reverify` triggers for crossing paths.
+3. **ONNX Runtime & OpenCV Thread Tuning (Stage 2)**: Configured `ORT_SEQUENTIAL`, `inter_op_num_threads=1`, `intra_op_num_threads=min(6, cpu_count)`, and `cv_num_threads=1` to eliminate CPU thread oversubscription.
+4. **Preallocated Detector Letterbox Canvas (Stage 2)**: Reused the `640×640` uint8 canvas with direct `cv2.resize(..., dst=...)` in `Detector._preprocess()`.
+5. **Decoder `grab()` Fast-Skipping (Stage 2)**: Used `VideoCapture.grab()` on skipped video-file frames (`detection_frame_skip > 1`), avoiding unnecessary YUV→BGR conversion while preserving RTSP `LiveSource`, timestamps, and frame counts.
+6. **Crash-Resilient Persistence**: Preserved crop-before-commit ordering, SQLite transaction safety, and `events.jsonl` startup reconciliation (`--kill-after 5` verified `PASS`).
+
+### Results Summary (3-Run Medians on Apple M5, CPU-Only)
+
+- **`record_20250620_190324.mp4`**: **64.91 FPS** (vs. `43.15` FPS on `main` `6cb2d5a`, `46.36` FPS on Stage 1 `9f84ab2`), **474 MB** peak RAM, **6/6** events matched.
+- **All 5 evaluation videos**: **53.84 – 68.45 FPS** (1.80x – 2.73x real-time, including 4K `video_sample1.mp4`), **100% event matching** against `main` (`6cb2d5a`). See [RESULTS.md](RESULTS.md) for full scorecards.
 
 ---
 

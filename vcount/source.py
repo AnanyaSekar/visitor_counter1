@@ -17,6 +17,8 @@ def open_stream(url, timeout_ms=5000):
 class VideoSource:
     """Reads every frame of a video in order."""
 
+    supports_grab_skip = True
+
     def __init__(self, path):
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
@@ -24,14 +26,22 @@ class VideoSource:
         self.frames_read = 0
         self.ended = False
 
-    def read(self, timeout=None):
-        """(frame, video_time_s, read_time) or None at the end of the file. Video time is the frame's PTS."""
-        ok, frame = self.cap.read()
+    def read(self, timeout=None, decode=True):
+        """(frame, video_time_s, read_time) or None at the end of the file. Video time is the frame's PTS.
+
+        When `decode=False`, advances the demuxer/decoder with `grab()` without YUV->BGR conversion.
+        """
+        if decode:
+            ok, frame = self.cap.read()
+        else:
+            ok = self.cap.grab()
+            frame = None
         if not ok:
             self.ended = True
             return None
         self.frames_read += 1
-        return frame, self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0, time.perf_counter()
+        t = (self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0) if decode else 0.0
+        return frame, t, time.perf_counter()
 
     def close(self):
         self.cap.release()

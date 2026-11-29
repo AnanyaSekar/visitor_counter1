@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from .align import align_face, face_quality
+from .align import GOOD_FACE_PX, align_face, face_quality, frontalness
 from .detector import Detection
 from .recognition import Gallery
 from .tracker import Tracker
@@ -41,7 +41,14 @@ class Pipeline:
         self.skip = max(1, int(cfg["detection_frame_skip"]))
         self.min_face_px = cfg["min_face_px"]
         self.registration_min_quality = cfg["registration_min_quality"]
-        self.gallery = Gallery(cfg["match_threshold"])
+        self.recognition_interval_frames = max(1, int(cfg.get("recognition_interval_frames", 4)))
+        self.recognition_warmup_embeddings = max(0, int(cfg.get("recognition_warmup_embeddings", 3)))
+        self.recognition_quality_delta = float(cfg.get("recognition_quality_delta", 0.15))
+        self.gallery = Gallery(
+            cfg["match_threshold"],
+            max_per_id=cfg.get("max_embeddings_per_id", 20),
+            duplicate_threshold=cfg.get("embedding_duplicate_threshold", 0.95),
+        )
         for face_id, emb in store.load_faces():
             self.gallery.add(face_id, emb)
         self.tracker = Tracker(cfg["track_max_age_s"])
@@ -65,6 +72,8 @@ class Pipeline:
             self.log.info("t=%.2f tracking start track=%d bbox=%s", t, tr.track_id, tr.det.bbox.astype(int).tolist())
         for tr in removed:
             self.log.info("t=%.2f tracking lost track=%d face_id=%s", t, tr.track_id, tr.face_id)
+            tr.first_crop = None
+            tr.needs_reverify = False
 
         for tr in matched + new:
             self._recognise(tr, frame, t)
@@ -73,6 +82,8 @@ class Pipeline:
             ev = self.visits.seen(
                 tr.face_id, t, tr.det.bbox.copy(), crop_face(frame, tr.det.bbox), tr.first_t, tr.first_bbox, tr.first_crop
             )
+            # Entry crop is consumed once the visit opens; release it from the track.
+            tr.first_crop = None
             if ev:
                 self.store.add_event(ev)
                 self.store.save_frame(frame, ev)
@@ -82,28 +93,51 @@ class Pipeline:
         self.store.flush()
 
     def _recognise(self, tr, frame, t):
+        # Fast pre-quality gate before expensive affine warp and Laplacian variance.
+        pre_quality = min(tr.det.score, min(1.0, tr.det.size / GOOD_FACE_PX), frontalness(tr.det.kps))
+        if pre_quality < self.registration_min_quality:
+            return
+
         if tr.face_id is not None:
-            cnt = getattr(tr, '_seen_cnt', 0) + 1
-            tr._seen_cnt = cnt
-            num_embs = len(self.gallery.embs.get(tr.face_id, []))
-            if num_embs >= self.gallery.max_per_id and (cnt % 4 != 0):
+            tr.seen_since_embed += 1
+            warmup_due = (
+                tr.warmup_embeds < self.recognition_warmup_embeddings
+                and len(self.gallery.embs.get(tr.face_id, ())) < self.recognition_warmup_embeddings
+            )
+            periodic_due = tr.seen_since_embed >= self.recognition_interval_frames
+            quality_gain = tr.best_quality < 0.85 and pre_quality > tr.best_quality + self.recognition_quality_delta
+            if not (tr.needs_reverify or warmup_due or periodic_due or quality_gain):
                 return
 
         aligned = align_face(frame, tr.det)
         quality = face_quality(tr.det, aligned)
         if quality < self.registration_min_quality:
             return  # blurry, small or side-on: wait for a better crop
+        if tr.face_id is not None:
+            warmup_due = (
+                tr.warmup_embeds < self.recognition_warmup_embeddings
+                and len(self.gallery.embs.get(tr.face_id, ())) < self.recognition_warmup_embeddings
+            )
+            periodic_due = tr.seen_since_embed >= self.recognition_interval_frames
+            if not (tr.needs_reverify or warmup_due or periodic_due) and quality <= tr.best_quality + self.recognition_quality_delta:
+                return
+
         emb = self.embedder.embed(aligned)
+        tr.seen_since_embed = 0
+        tr.needs_reverify = False
+        if tr.face_id is not None:
+            tr.warmup_embeds += 1
         best_id, sim = self.gallery.match(emb)
         self.log.info("t=%.2f embedding track=%d quality=%.2f best=%s sim=%.3f", t, tr.track_id, quality, best_id, sim)
 
         if tr.face_id is None:
+            tr.best_quality = quality
             if best_id is not None:
                 tr.face_id = best_id
                 self.log.info("t=%.2f recognition track=%d face_id=%d sim=%.3f", t, tr.track_id, best_id, sim)
             else:
                 tr.face_id = self.store.add_face(emb, t)
-                self.gallery.add(tr.face_id, emb)
+                self.gallery.add(tr.face_id, emb, quality=quality)
                 self.log.info("t=%.2f registration face_id=%d track=%d quality=%.2f", t, tr.face_id, tr.track_id, quality)
             return
 
@@ -112,9 +146,12 @@ class Pipeline:
             # The tracker followed the wrong face (people crossing): switch identity from here on.
             self.log.info("t=%.2f recognition track=%d face_id=%d->%d sim=%.3f", t, tr.track_id, tr.face_id, best_id, sim)
             tr.face_id = best_id
+            tr.best_quality = quality
+            tr.warmup_embeds = 0
             tr.first_t, tr.first_bbox, tr.first_crop = t, tr.det.bbox.copy(), crop_face(frame, tr.det.bbox)
         elif own >= self.gallery.threshold:
-            self.gallery.add(tr.face_id, emb)
+            tr.best_quality = max(tr.best_quality, quality)
+            self.gallery.add(tr.face_id, emb, quality=quality)
 
     def finish(self):
         """End of a file: close every open visit."""
@@ -130,18 +167,26 @@ END = object()
 class Prefetcher:
     """Reads the source on a background thread, up to `depth` frames ahead of the frame loop."""
 
-    def __init__(self, source, depth=PREFETCH_FRAMES):
+    def __init__(self, source, depth=PREFETCH_FRAMES, skip=1):
         self.source = source
+        self.skip = max(1, int(skip))
+        self._grab_skip = bool(getattr(source, "supports_grab_skip", False)) and self.skip > 1
         self.queue = queue.Queue(maxsize=depth)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
 
     def _read(self):
+        idx = 0
         while not self._stop.is_set():
-            item = self.source.read(timeout=0.5)
+            if self._grab_skip:
+                item = self.source.read(timeout=0.5, decode=(idx % self.skip == 0))
+            else:
+                item = self.source.read(timeout=0.5)
             if item is None and self.source.ended:
                 item = END
+            elif item is not None:
+                idx += 1
             while not self._stop.is_set():
                 try:
                     self.queue.put(item, timeout=0.5)
@@ -166,7 +211,7 @@ class Prefetcher:
 def run(pipeline, source, stop):
     """Frame loop. Returns the metrics.json dict."""
     latencies, done = [], []  # per frame: read-to-finished in ms, finish time in s since start
-    frames = Prefetcher(source)
+    frames = Prefetcher(source, skip=pipeline.skip)
     ended = False
     start = time.perf_counter()
     try:
