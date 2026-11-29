@@ -1,5 +1,6 @@
 {
   "num_threads": 0,
+  "cv_num_threads": 1,
   "detection_frame_skip": 2,
   "det_input_size": 640,
   "det_conf": 0.5,

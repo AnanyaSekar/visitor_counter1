@@ -45,18 +45,24 @@ class Detector:
             n = input_size // s
             ys, xs = np.mgrid[0:n, 0:n]
             self.anchors[s] = np.stack([xs.ravel(), ys.ravel()], axis=1).astype(np.float32) + 0.5
+        self._canvas = np.full((self.size, self.size, 3), 114, np.uint8)
+        self._last_rwh = None
 
-    def detect(self, frame):
+    def _preprocess(self, frame):
         h, w = frame.shape[:2]
         scale = self.size / max(h, w)
         rw, rh = round(w * scale), round(h * scale)
-        # Use INTER_LINEAR for fast resize without aliasing at small scale
-        resized = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_LINEAR)
-
-        canvas = np.full((self.size, self.size, 3), 114, np.uint8)
-        canvas[:rh, :rw] = resized
+        if self._last_rwh != (rw, rh):
+            if self._last_rwh is not None:
+                self._canvas.fill(114)
+            self._last_rwh = (rw, rh)
+        # Use INTER_LINEAR directly into the preallocated letterbox canvas.
+        cv2.resize(frame, (rw, rh), dst=self._canvas[:rh, :rw], interpolation=cv2.INTER_LINEAR)
         # YOLO models are trained on RGB; swapRB converts the BGR frame.
-        blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, swapRB=True)
+        return cv2.dnn.blobFromImage(self._canvas, 1 / 255.0, swapRB=True), scale, w, h
+
+    def detect(self, frame):
+        blob, scale, w, h = self._preprocess(frame)
         outputs = self.session.run(None, {self.input_name: blob})
 
         boxes, scores, kpss = [], [], []

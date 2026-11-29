@@ -167,18 +167,26 @@ END = object()
 class Prefetcher:
     """Reads the source on a background thread, up to `depth` frames ahead of the frame loop."""
 
-    def __init__(self, source, depth=PREFETCH_FRAMES):
+    def __init__(self, source, depth=PREFETCH_FRAMES, skip=1):
         self.source = source
+        self.skip = max(1, int(skip))
+        self._grab_skip = bool(getattr(source, "supports_grab_skip", False)) and self.skip > 1
         self.queue = queue.Queue(maxsize=depth)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
 
     def _read(self):
+        idx = 0
         while not self._stop.is_set():
-            item = self.source.read(timeout=0.5)
+            if self._grab_skip:
+                item = self.source.read(timeout=0.5, decode=(idx % self.skip == 0))
+            else:
+                item = self.source.read(timeout=0.5)
             if item is None and self.source.ended:
                 item = END
+            elif item is not None:
+                idx += 1
             while not self._stop.is_set():
                 try:
                     self.queue.put(item, timeout=0.5)
@@ -203,7 +211,7 @@ class Prefetcher:
 def run(pipeline, source, stop):
     """Frame loop. Returns the metrics.json dict."""
     latencies, done = [], []  # per frame: read-to-finished in ms, finish time in s since start
-    frames = Prefetcher(source)
+    frames = Prefetcher(source, skip=pipeline.skip)
     ended = False
     start = time.perf_counter()
     try:

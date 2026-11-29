@@ -489,3 +489,81 @@ def test_pipeline_gallery_warmup_and_reappearance():
         rows = store.db.execute("SELECT face_id, event FROM events ORDER BY id").fetchall()
         assert rows == [(1, "entry"), (1, "exit")]
         store.close()
+
+
+def test_detector_preallocated_canvas_equivalence():
+    import cv2
+    from vcount.detector import Detector
+
+    class _DummyInp:
+        name = "images"
+
+    class _DummySession:
+        def get_inputs(self):
+            return [_DummyInp()]
+
+    det = Detector("unused.onnx", 640, 0.5, session=_DummySession())
+    for (h, w) in [(1080, 1920), (1520, 2688), (480, 360)]:
+        frame = _textured_frame(h, w)
+        blob, scale, fw, fh = det._preprocess(frame)
+        assert (fw, fh) == (w, h)
+
+        ref_scale = 640 / max(h, w)
+        rw, rh = round(w * ref_scale), round(h * ref_scale)
+        ref_canvas = np.full((640, 640, 3), 114, np.uint8)
+        ref_canvas[:rh, :rw] = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        ref_blob = cv2.dnn.blobFromImage(ref_canvas, 1 / 255.0, swapRB=True)
+
+        assert scale == ref_scale
+        assert np.array_equal(blob, ref_blob)
+
+
+def test_video_source_grab_skip_and_eof():
+    import threading
+    import cv2
+    from vcount.pipeline import Pipeline, run
+    from vcount.source import VideoSource
+
+    # Write a 5-frame synthetic video file and verify skip=1 and skip=2
+    with tempfile.TemporaryDirectory() as tmpdir:
+        vid_path = Path(tmpdir) / "test.avi"
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        writer = cv2.VideoWriter(str(vid_path), fourcc, 10.0, (160, 120))
+        assert writer.isOpened()
+        for i in range(5):
+            frm = np.full((120, 160, 3), i * 40, dtype=np.uint8)
+            writer.write(frm)
+        writer.release()
+
+        for skip in (1, 2):
+            seen_frames = []
+
+            class _RecordingDetector:
+                def detect(self, frame):
+                    seen_frames.append(int(frame[0, 0, 0]))
+                    return []
+
+            cfg = {
+                "detection_frame_skip": skip,
+                "min_face_px": 32,
+                "registration_min_quality": 0.5,
+                "match_threshold": 0.4,
+                "track_max_age_s": 1.0,
+                "exit_grace_s": 2.0,
+            }
+            out_dir = Path(tmpdir) / f"out_{skip}"
+            store = Store(out_dir)
+            pipe = Pipeline(cfg, _RecordingDetector(), _StubEmbedder(lambda *_: _unit_vec(1)), store)
+            src = VideoSource(str(vid_path))
+            metrics = run(pipe, src, threading.Event())
+            src.close()
+            store.close()
+
+            assert src.ended is True
+            assert metrics["frames_read"] == 5
+            assert metrics["frames_processed"] == 5
+            expected_indices = list(range(0, 5, skip))
+            assert len(seen_frames) == len(expected_indices)
+            # MJPG compression may shift pixel values slightly; verify monotonic order matches expected frames
+            for got, idx in zip(seen_frames, expected_indices):
+                assert abs(got - idx * 40) <= 5
