@@ -220,5 +220,12 @@ out/
 - **RTSP Streams**: Network latency and packet drops are handled via automatic reconnection, but extreme network dropouts may pause frame ingestion.
 
 ---
+## Demo Video
+
+Watch the project demonstration on YouTube:
+
+[AI-Based Visitor Counter – Katomaran Hackathon Demo](https://youtu.be/sixB9rgRNM4)
+
+This video demonstrates the visitor counting system, face detection and recognition pipeline, entry and exit event generation, performance benchmarks, and automated tests.
 
 This project is a part of a hackathon run by https://katomaran.com
